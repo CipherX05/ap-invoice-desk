@@ -33,7 +33,12 @@ st.markdown("""
   .block-container {padding-top: 2.2rem; max-width: 1180px;}
   .verdict {border-radius: 10px; padding: 18px 22px; margin: 6px 0 14px 0;}
   .verdict h3 {margin: 0 0 6px 0; font-size: 1.05rem; letter-spacing: .08em;}
-  .verdict p  {margin: 0; font-size: 1.12rem; line-height: 1.5;}
+  .verdict p  {margin: 0; font-size: 1.12rem; line-height: 1.5;
+               color: #16181d !important;}
+  .verdict .code-chip {background: rgba(0,0,0,.10); color: #16181d;}
+  .stage {font-size: .95rem; padding: 3px 0;}
+  .doc-frame {border: 1px solid rgba(128,128,128,.35); border-radius: 8px;
+              overflow: hidden; margin-top: 10px;}
   .code-chip {font-family: ui-monospace, monospace; font-size: .74rem;
               background: rgba(0,0,0,.07); padding: 2px 8px; border-radius: 5px;}
   .muted {color: #6b7280; font-size: .86rem;}
@@ -85,6 +90,16 @@ def run_view():
 
         go = st.button("Process invoice", type="primary", use_container_width=True,
                        disabled=pdf_bytes is None)
+
+        if pdf_bytes:
+            try:
+                st.markdown('<div class="doc-frame">', unsafe_allow_html=True)
+                st.image(engine.render_page_png(pdf_bytes, scale=1.6),
+                         use_container_width=True)
+                st.markdown('</div>', unsafe_allow_html=True)
+                st.markdown(f'<p class="muted">{source}</p>', unsafe_allow_html=True)
+            except Exception:
+                pass
 
         with st.expander("Operating policy"):
             st.markdown(
@@ -165,8 +180,29 @@ def dashboard_view():
                "total", "status", "code", "assignee", "extraction_mode"]].copy()
     view.columns = ["Run", "When", "Vendor", "Invoice", "PO", "Total",
                     "Status", "Reason", "Owner", "Read as"]
-    st.dataframe(view, use_container_width=True, hide_index=True,
-                 column_config={"Total": st.column_config.NumberColumn(format="%.2f")})
+    badge = {"APPROVE": "APPROVED", "HOLD": "ON HOLD", "REJECT": "REJECTED"}
+    view["Status"] = view["Status"].map(lambda v: badge.get(v, v))
+    view["When"] = view["When"].str.replace("T", "  ", regex=False).str[5:]
+
+    def colour_status(col):
+        tone = {"APPROVED": "color:#1a7f3c; font-weight:600;",
+                "ON HOLD": "color:#a06a00; font-weight:600;",
+                "REJECTED": "color:#c02626; font-weight:600;"}
+        return [tone.get(v, "") for v in col]
+
+    st.dataframe(
+        view.style.apply(colour_status, subset=["Status"]),
+        use_container_width=True, hide_index=True,
+        column_config={
+            "Run": st.column_config.NumberColumn(width="small"),
+            "When": st.column_config.TextColumn(width="small"),
+            "Vendor": st.column_config.TextColumn(width="medium"),
+            "Total": st.column_config.NumberColumn(format="%.2f", width="small"),
+            "Reason": st.column_config.TextColumn(width="medium"),
+            "Owner": st.column_config.TextColumn(width="medium"),
+            "Read as": st.column_config.TextColumn(width="small"),
+        },
+    )
 
     st.divider()
     st.markdown("#### Open an individual run")
