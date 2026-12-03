@@ -151,9 +151,14 @@ def dashboard_view():
     c4.metric("Rejected", int((df.status == "REJECT").sum()))
     c5.metric("Auto-cleared value", inr(total_value))
 
-    touch = 1 - (df.status == "APPROVE").mean()
-    st.caption(f"Human touch rate: **{touch:.0%}** of invoices needed a person. "
-               f"The rest cleared end to end with a full audit trail.")
+    overrides = int((df.code == "APPROVE_HUMAN_RELEASED").sum())
+    touch = 1 - (df.code == "APPROVE_MATCHED").mean()
+    line = (f"Human touch rate: **{touch:.0%}** of invoices needed a person. "
+            f"The rest cleared end to end with a full audit trail.")
+    if overrides:
+        line += (f" **{overrides}** hold(s) were released by a human — each one is "
+                 f"evidence the policy was tighter than the business needs.")
+    st.caption(line)
 
     st.divider()
     view = df[["run_id", "started_at", "vendor", "invoice_number", "po_ref",
@@ -171,6 +176,28 @@ def dashboard_view():
     d = payload["decision"]
     verdict_block(Decision(d["status"], d["code"], d["headline"],
                            d["reasons"], d.get("assignee")))
+    if payload.get("override"):
+        o = payload["override"]
+        st.info(f"This is an override of run #{o['overrides_run_id']} "
+                f"(`{o['original_code']}`), released by {o['released_by']}.")
+
+    if row["status"] == "HOLD":
+        st.markdown("**Human decision**")
+        st.caption("A hold is a request for judgement, not a dead end. "
+                   "Releasing it does not erase the hold — the override is "
+                   "recorded as its own entry pointing back at it.")
+        with st.form(f"release_{rid}"):
+            who = st.text_input("Released by", value=row["assignee"] or "AP")
+            why = st.text_input("Reason", placeholder="e.g. Change order CO-118 raised; overrun approved")
+            submitted = st.form_submit_button("Release for payment", type="primary")
+        if submitted:
+            if not why.strip():
+                st.error("A reason is required. An override with no reason is not an audit trail.")
+            else:
+                new_id = engine.release_hold(rid, why.strip(), who.strip() or "AP")
+                st.success(f"Released as run #{new_id}.")
+                st.rerun()
+
     a, b = st.columns(2)
     with a:
         st.markdown("**Extracted record**")

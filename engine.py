@@ -110,7 +110,8 @@ def prior_billed(conn, po_number: str, exclude_invoice: str | None = None) -> fl
     """
     rows = conn.execute(
         "SELECT invoice_number, total, status FROM runs "
-        "WHERE po_ref = ? AND status IN ('APPROVE','HOLD')",
+        "WHERE po_ref = ? AND status IN ('APPROVE','HOLD') "
+        "ORDER BY run_id",
         (po_number,),
     ).fetchall()
     seen, out = set(), 0.0
@@ -121,6 +122,58 @@ def prior_billed(conn, po_number: str, exclude_invoice: str | None = None) -> fl
         seen.add(key)
         out += float(r["total"] or 0.0)
     return out
+
+
+def release_hold(run_id: int, reason: str, released_by: str) -> int:
+    """A human overrides a hold and clears the invoice for payment.
+
+    This does not edit the original run. The hold stays in the audit trail
+    exactly as the process produced it, and the override is recorded as its own
+    event pointing back at it. An auditor can see both what the process decided
+    and what a person decided afterwards.
+
+    Each override is also a labelled example: a hold that a human released
+    unchanged is evidence the policy was tighter than the business needs. Those
+    are what a later version would learn from.
+    """
+    conn = db()
+    src = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+    if src is None:
+        raise ValueError(f"No run #{run_id}")
+    if src["status"] != "HOLD":
+        raise ValueError(f"Run #{run_id} is {src['status']}, not a hold")
+
+    payload = json.loads(src["payload"])
+    payload["override"] = {
+        "overrides_run_id": run_id,
+        "original_code": src["code"],
+        "released_by": released_by,
+        "reason": reason,
+        "released_at": dt.datetime.now().isoformat(timespec="seconds"),
+    }
+
+    d = Decision(
+        "APPROVE", "APPROVE_HUMAN_RELEASED",
+        f"Released for payment by {released_by}, overriding the hold on run #{run_id}.",
+        [f"The process held this invoice: {src['headline']}",
+         f"{released_by} reviewed it and released it. Reason given: {reason}",
+         "The original hold is unchanged in the audit trail. This override sits "
+         "alongside it, so both decisions remain visible."],
+        released_by,
+    )
+    cur = conn.execute(
+        "INSERT INTO runs (started_at, source_file, vendor, invoice_number, invoice_date,"
+        " po_ref, total, status, code, headline, assignee, extraction_mode, payload)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (dt.datetime.now().isoformat(timespec="seconds"), src["source_file"],
+         src["vendor"], src["invoice_number"], src["invoice_date"], src["po_ref"],
+         src["total"], d.status, d.code, d.headline, d.assignee,
+         src["extraction_mode"], json.dumps({**payload, "decision": asdict(d)}, default=str)),
+    )
+    conn.commit()
+    new_id = cur.lastrowid
+    conn.close()
+    return new_id
 
 
 def is_duplicate(conn, vendor: str, invoice_number: str) -> sqlite3.Row | None:
