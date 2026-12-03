@@ -1,0 +1,6 @@
+streamlit>=1.40
+pandas>=2.2
+pdfplumber>=0.11
+pypdfium2>=4.30
+reportlab>=4.2
+google-genai>=1.0

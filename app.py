@@ -1,0 +1,222 @@
+"""
+AP Invoice Desk -- a digital employee for accounts payable.
+
+Two views:
+  Run      -- drop an invoice in, watch each stage execute, read the decision.
+  Dashboard -- the audit trail: every invoice this process has ever seen.
+"""
+from __future__ import annotations
+
+import os
+import json
+import time
+import sqlite3
+
+import pandas as pd
+import streamlit as st
+
+import engine
+from engine import STAGES, POLICY, Decision, StageResult, inr
+
+st.set_page_config(page_title="AP Invoice Desk", page_icon="•", layout="wide")
+
+SAMPLES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "invoices")
+
+STATUS_STYLE = {
+    "APPROVE": ("#0f7b33", "#e8f6ec", "APPROVED"),
+    "HOLD":    ("#8a5a00", "#fdf3e0", "ON HOLD"),
+    "REJECT":  ("#a32020", "#fdeaea", "REJECTED"),
+}
+
+st.markdown("""
+<style>
+  .block-container {padding-top: 2.2rem; max-width: 1180px;}
+  .verdict {border-radius: 10px; padding: 18px 22px; margin: 6px 0 14px 0;}
+  .verdict h3 {margin: 0 0 6px 0; font-size: 1.05rem; letter-spacing: .08em;}
+  .verdict p  {margin: 0; font-size: 1.12rem; line-height: 1.5;}
+  .code-chip {font-family: ui-monospace, monospace; font-size: .74rem;
+              background: rgba(0,0,0,.07); padding: 2px 8px; border-radius: 5px;}
+  .muted {color: #6b7280; font-size: .86rem;}
+  div[data-testid="stMetricValue"] {font-size: 1.5rem;}
+</style>
+""", unsafe_allow_html=True)
+
+
+# ---------------------------------------------------------------------------
+def load_runs() -> pd.DataFrame:
+    conn = engine.db()
+    df = pd.read_sql_query("SELECT * FROM runs ORDER BY run_id DESC", conn)
+    conn.close()
+    return df
+
+
+def verdict_block(d: Decision):
+    colour, bg, label = STATUS_STYLE[d.status]
+    st.markdown(
+        f"""<div class="verdict" style="background:{bg}; border-left:5px solid {colour};">
+              <h3 style="color:{colour};">{label} &nbsp;<span class="code-chip">{d.code}</span></h3>
+              <p>{d.headline}</p>
+            </div>""",
+        unsafe_allow_html=True,
+    )
+    st.markdown("**Why**")
+    for r in d.reasons:
+        st.markdown(f"- {r}")
+    if d.assignee:
+        st.markdown(f'<p class="muted">Routed to <b>{d.assignee}</b> with the '
+                    f'context above already assembled.</p>', unsafe_allow_html=True)
+
+
+def run_view():
+    left, right = st.columns([1, 1.9], gap="large")
+
+    with left:
+        st.markdown("#### Input")
+        names = sorted(os.listdir(SAMPLES)) if os.path.isdir(SAMPLES) else []
+        choice = st.selectbox("Sample invoice", ["-- upload my own --"] + names)
+        upload = st.file_uploader("or drop a PDF", type=["pdf"], label_visibility="collapsed")
+
+        if upload is not None:
+            pdf_bytes, source = upload.read(), upload.name
+        elif choice != "-- upload my own --":
+            pdf_bytes, source = open(os.path.join(SAMPLES, choice), "rb").read(), choice
+        else:
+            pdf_bytes, source = None, None
+
+        go = st.button("Process invoice", type="primary", use_container_width=True,
+                       disabled=pdf_bytes is None)
+
+        with st.expander("Operating policy"):
+            st.markdown(
+                f"""
+- PO overbilling tolerance: **{POLICY['po_tolerance_pct']:.0%}**
+- Arithmetic rounding slack: **{inr(POLICY['arithmetic_slack_inr'])}**
+- Automation ceiling: **{inr(POLICY['auto_approve_ceiling_inr'])}**
+- Vendor-name match floor: **{POLICY['vendor_match_floor']:.0%}**
+- Scanned invoices always reviewed: **{POLICY['vision_requires_review']}**
+
+The model extracts fields. Every number and every decision is computed in Python.
+                """
+            )
+
+    with right:
+        st.markdown("#### Live run")
+        if not go or pdf_bytes is None:
+            st.info("Pick an invoice on the left and press **Process invoice**. "
+                    "Each stage appears here as it executes.")
+            return
+
+        placeholders = {s: st.empty() for s in STAGES}
+        for s in STAGES:
+            placeholders[s].markdown(f'<span class="muted">○ &nbsp;{s}</span>',
+                                     unsafe_allow_html=True)
+
+        final: Decision | None = None
+        details: list[StageResult] = []
+
+        for ev in engine.process(pdf_bytes, source):
+            if isinstance(ev, Decision):
+                final = ev
+                break
+            details.append(ev)
+            mark = "✓" if ev.ok else "!"
+            colour = "#0f7b33" if ev.ok else "#8a5a00"
+            placeholders[ev.stage].markdown(
+                f'<span style="color:{colour};font-weight:600;">{mark} &nbsp;{ev.stage}</span>'
+                f' &nbsp;<span class="muted">{ev.summary} · {ev.ms} ms</span>',
+                unsafe_allow_html=True,
+            )
+            time.sleep(0.18)   # purely so the stages are legible on video
+
+        if final:
+            st.divider()
+            verdict_block(final)
+            with st.expander("Stage detail (what each step actually saw)"):
+                for sr in details:
+                    st.markdown(f"**{sr.stage}** · {sr.ms} ms")
+                    st.json(sr.detail, expanded=False)
+
+
+def dashboard_view():
+    df = load_runs()
+    if df.empty:
+        st.info("No runs yet. Process an invoice on the Run tab.")
+        return
+
+    total_value = df.loc[df.status == "APPROVE", "total"].sum()
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Invoices seen", len(df))
+    c2.metric("Approved", int((df.status == "APPROVE").sum()))
+    c3.metric("On hold", int((df.status == "HOLD").sum()))
+    c4.metric("Rejected", int((df.status == "REJECT").sum()))
+    c5.metric("Auto-cleared value", inr(total_value))
+
+    touch = 1 - (df.status == "APPROVE").mean()
+    st.caption(f"Human touch rate: **{touch:.0%}** of invoices needed a person. "
+               f"The rest cleared end to end with a full audit trail.")
+
+    st.divider()
+    view = df[["run_id", "started_at", "vendor", "invoice_number", "po_ref",
+               "total", "status", "code", "assignee", "extraction_mode"]].copy()
+    view.columns = ["Run", "When", "Vendor", "Invoice", "PO", "Total",
+                    "Status", "Reason", "Owner", "Read as"]
+    st.dataframe(view, use_container_width=True, hide_index=True,
+                 column_config={"Total": st.column_config.NumberColumn(format="%.2f")})
+
+    st.divider()
+    st.markdown("#### Open an individual run")
+    rid = st.selectbox("Run", df.run_id.tolist(), format_func=lambda r: f"#{r}")
+    row = df[df.run_id == rid].iloc[0]
+    payload = json.loads(row["payload"])
+    d = payload["decision"]
+    verdict_block(Decision(d["status"], d["code"], d["headline"],
+                           d["reasons"], d.get("assignee")))
+    a, b = st.columns(2)
+    with a:
+        st.markdown("**Extracted record**")
+        st.json(payload["extracted"], expanded=False)
+    with b:
+        st.markdown("**PO match**")
+        st.json(payload["match"], expanded=False)
+
+
+# ---------------------------------------------------------------------------
+st.markdown("## AP Invoice Desk")
+st.markdown(
+    '<p class="muted">A digital employee for accounts payable. It takes an invoice, '
+    'reads it, checks it against the purchase order, and either clears it for payment '
+    'or hands it to the right person with the reasoning already assembled. '
+    'Every decision is logged.</p>',
+    unsafe_allow_html=True,
+)
+
+tab_run, tab_dash = st.tabs(["Run", "Dashboard"])
+with tab_run:
+    run_view()
+with tab_dash:
+    dashboard_view()
+
+with st.sidebar:
+    st.markdown("### Reset")
+    st.caption("Clears the audit trail so a demo starts from zero. "
+               "The split-PO case depends on run history, so run the samples in order.")
+    if st.button("Clear all runs"):
+        conn = engine.db()
+        conn.execute("DELETE FROM runs")
+        conn.commit()
+        conn.close()
+        st.success("Audit trail cleared.")
+        st.rerun()
+
+    st.divider()
+    st.markdown("### Demo order")
+    st.markdown("""
+1. `INV-2104_bluepeak` — happy path
+2. `INV-2188_acme_part1` — approves
+3. `INV-2241_acme_part2` — **over-PO, only visible cumulatively**
+4. `INV-2104_bluepeak_RESENT` — duplicate
+5. `INV-2291_northwind_SCANNED` — no text layer
+6. `INV-2310_vertex_BADMATH` — arithmetic
+7. `INV-NONE_suraj` — missing field
+8. `INV-2333_orion_VARIANT` — fuzzy vendor match
+""")

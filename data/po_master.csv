@@ -1,0 +1,8 @@
+po_number,vendor,po_value,currency,status,buyer
+PO-1043,Acme Industrial Corporation,750000.0,INR,OPEN,Priya Nair
+PO-1051,Northwind Logistics Pvt Ltd,220000.0,INR,OPEN,Rahul Menon
+PO-1066,Bluepeak Software Services,480000.0,INR,OPEN,Priya Nair
+PO-1072,Suraj Packaging & Supplies,95000.0,INR,OPEN,Anil Kumar
+PO-1088,Vertex Facility Management,310000.0,INR,OPEN,Rahul Menon
+PO-1095,Orion Components Ltd,1400000.0,INR,OPEN,Anil Kumar
+PO-1102,Lakeview Print House,64000.0,INR,CLOSED,Priya Nair
