@@ -156,7 +156,7 @@ Schema:
   "currency": string|null,             // ISO code, e.g. INR
   "line_items": [ {"description": string, "quantity": number, "unit_price": number, "amount": number} ],
   "subtotal": number|null,
-  "tax_amount": number|null,
+  "tax_amount": number|null,           // TOTAL of all tax components combined (CGST + SGST + IGST + VAT + cess)
   "total": number|null,                // the total exactly as PRINTED, even if it looks wrong
   "notes": string|null
 }
@@ -169,14 +169,20 @@ Rules:
 """
 
 
+def _setting(name: str, default=None):
+    """Read config from the environment locally, or Streamlit secrets once deployed."""
+    v = os.environ.get(name)
+    if v:
+        return v
+    try:
+        import streamlit as st
+        return st.secrets.get(name, default)
+    except Exception:
+        return default
+
+
 def _client():
-    api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
-    if not api_key:
-        try:
-            import streamlit as st
-            api_key = st.secrets.get("GOOGLE_API_KEY")
-        except Exception:
-            pass
+    api_key = _setting("GOOGLE_API_KEY") or _setting("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError(
             "No GOOGLE_API_KEY found. Set it as an environment variable, or in "
@@ -186,8 +192,9 @@ def _client():
     return genai.Client(api_key=api_key)
 
 
-MODEL = os.environ.get("ZAMP_MODEL", "gemini-3.8-flash")
-MODEL_CANDIDATES = [MODEL, "gemini-3.8-flash", "gemini-flash-latest", "gemini-2.5-flash"]
+MODEL = _setting("ZAMP_MODEL", "gemini-3.8-flash")
+MODEL_CANDIDATES = [MODEL, "gemini-flash-latest", "gemini-2.5-flash",
+                    "gemini-3.8-flash", "gemini-2.5-flash-lite"]
 
 RETRYABLE = ("429", "503", "500", "quota", "resource_exhausted",
              "unavailable", "overloaded", "high demand", "deadline", "timeout")
@@ -229,25 +236,15 @@ def _parse_json(raw: str) -> dict:
 
 
 def extract_from_text(text: str) -> dict:
-    client = _client()
-    resp = client.models.generate_content(
-        model=MODEL,
-        contents=[EXTRACTION_PROMPT, "\n\nINVOICE TEXT:\n" + text],
-    )
-    return _parse_json(resp.text)
+    return _parse_json(_generate([EXTRACTION_PROMPT, "\n\nINVOICE TEXT:\n" + text]))
 
 
 def extract_from_image(png_bytes: bytes) -> dict:
     from google.genai import types
-    client = _client()
-    resp = client.models.generate_content(
-        model=MODEL,
-        contents=[
-            EXTRACTION_PROMPT,
-            types.Part.from_bytes(data=png_bytes, mime_type="image/png"),
-        ],
-    )
-    return _parse_json(resp.text)
+    return _parse_json(_generate([
+        EXTRACTION_PROMPT,
+        types.Part.from_bytes(data=png_bytes, mime_type="image/png"),
+    ]))
 
 
 def render_page_png(pdf_bytes: bytes, scale: float = 2.4) -> bytes:
